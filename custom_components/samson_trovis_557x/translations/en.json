@@ -97,6 +97,9 @@
   },
   "entity": {
     "sensor": {
+      "datapoint_scan": {
+        "name": "ZZ - Sniffer Status"
+      },
       "system_code": {
         "name": "System code number"
       },
@@ -798,6 +801,14 @@
       },
       "control_parameter_mode": {
         "name": "{component} 3-point control mode"
+      }
+    },
+    "button": {
+      "datapoint_scan": {
+        "name": "ZZ - Sniffer Start / Stop (takes time!)"
+      },
+      "clear_auto_exclusions": {
+        "name": "Reset automatically excluded Modbus addresses"
       }
     }
   },

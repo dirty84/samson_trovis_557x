@@ -8,6 +8,7 @@ the same shared components and never own exclusive datapoints.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import time
 from enum import IntEnum
 from typing import Literal
 
@@ -17,7 +18,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory
+from homeassistant.const import MATCH_ALL, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from trovis_modbus import (
@@ -48,6 +49,7 @@ SensorValueKind = Literal[
     "number",
     "enum",
     "month_day",
+    "clock_time",
     "heating_curves",
     "heating_operating_mode",
     "operating_mode_code",
@@ -411,6 +413,7 @@ _GLOBAL: tuple[TrovisSensorDescription, ...] = (
         "controller",
         "max_flow_setpoint",
         "Max flow setpoint",
+        # Follows the heating curve continuously: keep long-term statistics.
         state_class=SensorStateClass.MEASUREMENT,
     ),
     _enum_sensor("controller", "switch_top", "Switch top"),
@@ -587,6 +590,109 @@ _RK4: tuple[TrovisSensorDescription, ...] = (
     ),
 )
 
+
+def _heat_meter_sensor_descriptions(index: int) -> tuple[TrovisSensorDescription, ...]:
+    """Identical read-only entity layout for each enabled WMZ1..WMZ3."""
+    component = f"wmz{index}"
+
+    def measurement(
+        field: str,
+        label: str,
+        *,
+        state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT,
+        device_class: SensorDeviceClass | None = None,
+        enabled: bool = True,
+        entity_category: EntityCategory | None = None,
+    ) -> TrovisSensorDescription:
+        return _number_sensor(
+            component,
+            field,
+            f"WMZ{index} – {label}",
+            key=f"{component}_{field}",
+            state_class=state_class,
+            device_class=device_class,
+            enabled=enabled,
+            entity_category=entity_category,
+        )
+
+    result: list[TrovisSensorDescription] = [
+        measurement(
+            "energy",
+            "Energy",
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            device_class=SensorDeviceClass.ENERGY,
+        ),
+        measurement(
+            "volume",
+            "Volume",
+            state_class=SensorStateClass.TOTAL_INCREASING,
+        ),
+        measurement("power", "Power", device_class=SensorDeviceClass.POWER),
+        measurement("flow_rate", "Flow rate"),
+        measurement(
+            "operating_time",
+            "Operating time",
+            state_class=None,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        measurement(
+            "status",
+            "Status",
+            state_class=None,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        measurement(
+            "error_status",
+            "Error status",
+            state_class=None,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        measurement(
+            "manufacturer_id",
+            "Manufacturer ID",
+            state_class=None,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            enabled=False,
+        ),
+    ]
+    for field, label in (
+        ("flow_rate_unit", "Flow rate source unit"),
+        ("volume_unit", "Volume source unit"),
+        ("power_unit", "Power source unit"),
+        ("energy_unit", "Energy source unit"),
+    ):
+        result.append(
+            _enum_sensor(
+                component,
+                field,
+                f"WMZ{index} – {label}",
+                key=f"{component}_{field}",
+                enabled=False,
+            )
+        )
+    result.extend(
+        (
+            TrovisSensorDescription(
+                key=f"{component}_volume_read_date",
+                name=f"WMZ{index} – Volume read date",
+                component=component,
+                field="volume_read_date",
+                value_kind="month_day",
+                entity_category=EntityCategory.DIAGNOSTIC,
+            ),
+            TrovisSensorDescription(
+                key=f"{component}_volume_read_time",
+                name=f"WMZ{index} – Volume read time",
+                component=component,
+                field="volume_read_time",
+                value_kind="clock_time",
+                entity_category=EntityCategory.DIAGNOSTIC,
+            ),
+        )
+    )
+    return tuple(result)
+
+
 _BUFFER_TANK: tuple[TrovisSensorDescription, ...] = (
     _enum_sensor(
         "buffer_tank",
@@ -616,7 +722,11 @@ def _description_supported(
 ) -> bool:
     """Return whether a sensor description applies to this device."""
     if description.component == "sensors":
-        if description.field not in coordinator.device.available_sensor_keys:
+        if (
+            description.field not in coordinator.device.available_sensor_keys
+            and description.field
+            not in coordinator.device.added_override_fields.get("sensors", frozenset())
+        ):
             return False
     if description.component in {"rk1", "rk2", "rk3"}:
         index = int(description.component[-1])
@@ -625,6 +735,15 @@ def _description_supported(
             and index not in coordinator.device.room_heating_circuit_indices
         ):
             return False
+
+    # Plain controller/info descriptions may still refer directly to a typed
+    # field.  Respect its effective firmware/exclusion availability; derived
+    # Python properties without a Modbus descriptor retain their old rules.
+    component = getattr(coordinator.device, description.component)
+    if description.field in type(
+        component
+    ).declared_fields and not component.is_field_readable(description.field):
+        return False
 
     if description.value_kind in (
         "plain",
@@ -635,6 +754,67 @@ def _description_supported(
         return True
     component = getattr(coordinator.device, description.component)
     return component_supports_datapoint(component, description.field)
+
+
+def _added_override_sensor_descriptions(
+    coordinator: TrovisCoordinator,
+) -> list[TrovisSensorDescription]:
+    """Expose explicitly defined new, documented read-only numeric/enum fields.
+
+    This is intentionally NOT an unrestricted metadata-to-entity conversion:
+    the library's firmware table must explicitly introduce the field, metadata
+    must include a human-readable description, and only non-writable number and
+    enum data points are supported.  New sensors start disabled by default;
+    no dynamic entities are created after setup.
+    """
+    device = coordinator.device
+    result: list[TrovisSensorDescription] = []
+    enabled_components = {
+        "info",
+        "controller",
+        "clock",
+        "functions",
+        "parameters",
+        "sensors",
+        *(f"rk{i}" for i in device.control_circuit_indices if i <= 3),
+        *(("rk4",) if device.has_rk4 else ()),
+        *(("buffer_tank",) if device.has_buffer_tank_circuit else ()),
+        *(("solar",) if device.has_solar else ()),
+        *(f"wmz{i}" for i in device.heat_meter_indices),
+    }
+    for component_name, fields in device.added_override_fields.items():
+        if component_name not in enabled_components:
+            continue
+        component = getattr(device, component_name)
+        for field in sorted(fields):
+            if not component.is_field_readable(field):
+                continue
+            metadata = component.metadata_for(field)
+            if metadata is None or not metadata.description or metadata.writable:
+                continue
+            key = f"{component_name}_{field}"
+            if metadata.value_kind == "number" and metadata.number is not None:
+                result.append(
+                    _number_sensor(
+                        component_name,
+                        field,
+                        metadata.description,
+                        key=key,
+                        enabled=False,
+                        state_class=None,
+                    )
+                )
+            elif metadata.value_kind == "enum" and metadata.enum is not None:
+                result.append(
+                    _enum_sensor(
+                        component_name,
+                        field,
+                        metadata.description,
+                        key=key,
+                        enabled=False,
+                    )
+                )
+    return result
 
 
 def _uses_physical_sensor_statistics(description: TrovisSensorDescription) -> bool:
@@ -664,6 +844,14 @@ async def async_setup_entry(
         descriptions.extend(_BUFFER_TANK)
     if coordinator.device.has_solar:
         descriptions.extend(_SOLAR)
+    for index in coordinator.device.heat_meter_indices:
+        descriptions.extend(_heat_meter_sensor_descriptions(index))
+    existing_keys = {description.key for description in descriptions}
+    descriptions.extend(
+        description
+        for description in _added_override_sensor_descriptions(coordinator)
+        if description.key not in existing_keys
+    )
     statistics_manager = PhysicalSensorStatisticsManager(hass)
     entities: list[SensorEntity] = [
         TrovisSensor(
@@ -684,6 +872,7 @@ async def async_setup_entry(
     )
     if coordinator.device.has_rk4:
         entities.append(TrovisDomesticHotWaterSimulationSensor(coordinator))
+    entities.append(TrovisModbusAddressScanSensor(coordinator))
     async_add_entities(entities)
     entry.async_on_unload(statistics_manager.stop)
     statistics_manager.start()
@@ -861,6 +1050,10 @@ class TrovisSensor(TrovisEntity, SensorEntity):
             if not isinstance(value, MonthDay):
                 return None
             return f"{value.month:02d}-{value.day:02d}"
+        if self.entity_description.value_kind == "clock_time":
+            if not isinstance(value, time):
+                return None
+            return value.isoformat(timespec="minutes")
         if self.entity_description.value_kind == "enum":
             try:
                 return self._key_by_value.get(int(value))
@@ -888,3 +1081,49 @@ class TrovisSensor(TrovisEntity, SensorEntity):
             return None
 
         return {"month": value.month, "day": value.day}
+
+
+class TrovisModbusAddressScanSensor(TrovisEntity, SensorEntity):
+    """Root-controller diagnostics; report is excluded from recorder attributes."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:database-search"
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+
+    def __init__(self, coordinator: TrovisCoordinator) -> None:
+        super().__init__(
+            coordinator,
+            "datapoint_scan",
+            "controller",
+            "sensor",
+            translation_key="datapoint_scan",
+        )
+
+    @property
+    def available(self) -> bool:
+        """Keep progress/report available independently of normal poll health."""
+        return True
+
+    @property
+    def native_value(self) -> str:
+        """Report phase progress directly in the 255-character entity state."""
+        return self.coordinator.scan_status
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        """Expose copyable report without recording it in HA history."""
+        attributes: dict[str, object] = {
+            "read_operations": self.coordinator.scan_requests,
+        }
+        if self.coordinator.scan_timestamp is not None:
+            attributes["last_scan"] = self.coordinator.scan_timestamp
+        if self.coordinator.scan_report is not None:
+            attributes["scan_report"] = self.coordinator.scan_report
+        return attributes
+
+    async def async_added_to_hass(self) -> None:
+        """Listen only to scan updates; do not refresh all device entities."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self.coordinator.register_scan_listener(self.async_write_ha_state)
+        )

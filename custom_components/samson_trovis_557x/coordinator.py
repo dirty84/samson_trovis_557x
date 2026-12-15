@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-from datetime import timedelta
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
@@ -17,57 +19,42 @@ from homeassistant.helpers.update_coordinator import (
 from modbus_connection import (
     ModbusConnectionError,
     ModbusError,
-    ModbusExceptionError,
     ModbusTimeoutError,
 )
-from trovis_modbus import DEFAULT_WRITE_ACCESS_CODE, Trovis557x
+from trovis_modbus import (
+    DEFAULT_WRITE_ACCESS_CODE,
+    ScanProgress,
+    Trovis557x,
+    async_scan_datapoints,
+)
+from trovis_modbus.sniffer import COIL_COUNT, REGISTER_COUNT
+from trovis_modbus.utils import (
+    async_confirm_illegal_addresses,
+    illegal_address_block,
+)
 
 from .const import (
     CONF_ACCESS_CODE,
-    CONF_DETECTED_SENSORS,
     CONF_EXCLUDED_COILS,
     CONF_EXCLUDED_REGISTERS,
     DOMAIN,
     SCAN_INTERVAL,
 )
-from .modbus_link import DEGRADED_RETRY_SECONDS, LinkGrace
-from .read_exclusions import format_address_list, parse_address_list
+from .exclusion_state import (
+    CONF_AUTO_EXCLUSIONS_FIRMWARE,
+    option_parts,
+    with_confirmed_automatic,
+)
+from .fw200_compat import (
+    async_confirm_garbled_addresses,
+    garbled_block,
+    is_desync,
+)
+from .link_grace import DEGRADED_RETRY_SECONDS, LinkGrace
+from .read_exclusions import parse_address_list
 
 _LOGGER = logging.getLogger(__name__)
 _DEV_LOGGER = logging.getLogger("TROVIS dev log")
-
-# Modbus exception code 2: the controller does not implement the address.
-# Older firmware (e.g. TROVIS 5573 V2.00) lacks registers that the model
-# profile expects, so a single unknown address must not fail the full read.
-_ILLEGAL_DATA_ADDRESS = 2
-
-# Address space of a refused block -> (option key, single-address reader name).
-# Only spaces that the read-exclusion options cover are handled.
-_LEARNABLE_SPACES: dict[str, tuple[str, str]] = {
-    "holding": (CONF_EXCLUDED_REGISTERS, "read_holding_registers"),
-    "coil": (CONF_EXCLUDED_COILS, "read_coils"),
-}
-
-# Upper bound for addresses auto-excluded per space. Prevents a misbehaving
-# link (wrong unit ID, foreign device) from silently excluding everything.
-_MAX_AUTO_EXCLUDED_PER_SPACE = 64
-
-# TROVIS 5573 FW 2.00 answers unsupported coils with a malformed exception
-# frame (wrong byte after 0x81, trailing junk). The backend then raises a
-# protocol error without block metadata, only the call prefix, e.g.
-# "read_coils(401, 13): ...". Map that prefix back to the refused block.
-_CALL_PREFIX = re.compile(
-    r"^(read_holding_registers|read_coils)\((\d+), (\d+)\)"
-)
-# After a malformed reply the TROVIS keeps sending junk bytes for a while
-# (observed: >200 bytes, ~100 ms). Wait before each probe so the residue
-# does not corrupt the next answer and wrongly exclude a valid address.
-_GARBLED_SETTLE_SECONDS = 0.3
-
-_READER_TO_SPACE = {
-    "read_holding_registers": "holding",
-    "read_coils": "coil",
-}
 
 type TrovisConfigEntry = ConfigEntry["TrovisCoordinator"]
 
@@ -94,10 +81,21 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
 
         self.device = device
         self._developer_mode = developer_mode
-        self._sensor_redetect_done = False
-        # Short link outages (ESPHome serial proxy) keep the last good values
-        # instead of turning every entity unavailable; see LinkGrace.
+        self._exclusion_reload_pending = False
+        self._modbus_lock = asyncio.Lock()
+        self._scan_active = False
+        self._scan_task: asyncio.Task[None] | None = None
+        self._scan_listener: Callable[[], None] | None = None
+        self._scan_last_progress = 0
+        self._scan_last_phase: str | None = None
+        self._scan_unloading = False
+        # Short link outages (ESPHome serial/TCP bridge) keep the last good
+        # values instead of turning every entity unavailable; see LinkGrace.
         self._grace = LinkGrace()
+        self.scan_status = "Idle"
+        self.scan_report: str | None = None
+        self.scan_timestamp: str | None = None
+        self.scan_requests = 0
 
         if developer_mode:
             _DEV_LOGGER.setLevel(logging.INFO)
@@ -112,47 +110,210 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
             )
         )
 
+    @property
+    def scan_active(self) -> bool:
+        """Whether the controller is reserved for its read-only address scan."""
+        return self._scan_active
+
+    def register_scan_listener(
+        self, listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Publish scan state only to the scan entity, not all TROVIS entities."""
+        self._scan_listener = listener
+
+        def unsubscribe() -> None:
+            if self._scan_listener is listener:
+                self._scan_listener = None
+
+        return unsubscribe
+
+    def _notify_scan(self) -> None:
+        if self._scan_listener is not None:
+            self._scan_listener()
+
+    @asynccontextmanager
+    async def async_modbus_write_guard(self) -> AsyncIterator[None]:
+        """Never allow HA-originated Modbus writes to overlap a scan/poll."""
+        if self._scan_active:
+            raise HomeAssistantError(
+                "TROVIS datapoint scan is running; writing is paused"
+            )
+        async with self._modbus_lock:
+            if self._scan_active:
+                raise HomeAssistantError(
+                    "TROVIS datapoint scan is running; writing is paused"
+                )
+            yield
+
+    def async_toggle_scan(self) -> None:
+        """Start a fresh scan or request cancellation of the running scan."""
+        if self._scan_task is not None and not self._scan_task.done():
+            if self._scan_active and self.scan_status != "Cancelling":
+                self.scan_status = "Cancelling"
+                self._scan_task.cancel()
+                self._notify_scan()
+            return
+        if self._scan_unloading:
+            return
+        self._scan_active = True
+        self.update_interval = None
+        self.scan_report = None
+        self.scan_timestamp = None
+        self.scan_requests = 0
+        self.scan_status = f"0/{REGISTER_COUNT} registers analyzed"
+        self._scan_last_phase = None
+        self._scan_last_progress = 0
+        self._notify_scan()
+        _LOGGER.info(
+            "%s: Starting read-only Modbus datapoint scan (model=%s, "
+            "firmware=%s, %d registers, %d coils); normal polling paused",
+            self.config_entry.title,
+            self.device.model,
+            self.device.info.firmware_version or self.device.firmware_reference,
+            REGISTER_COUNT,
+            COIL_COUNT,
+        )
+        try:
+            self._scan_task = self.config_entry.async_create_background_task(
+                self.hass,
+                self._async_run_scan(),
+                name=f"TROVIS datapoint scan: {self.config_entry.title}",
+                eager_start=True,
+            )
+        except Exception:
+            _LOGGER.exception(
+                "%s: Could not start Modbus datapoint scan",
+                self.config_entry.title,
+            )
+            self._scan_active = False
+            self.update_interval = SCAN_INTERVAL
+            self.scan_status = "Failed"
+            self.async_set_updated_data(self.device)
+            self._notify_scan()
+            raise
+
+    def _scan_progress(self, update: ScanProgress) -> None:
+        """Throttle only the scan entity; avoid updating all polled entities."""
+        self.scan_requests = update.requests
+        if (
+            update.space != self._scan_last_phase
+            or update.analyzed == update.total
+            or update.analyzed - self._scan_last_progress >= 200
+        ):
+            self.scan_status = (
+                f"{update.analyzed}/{update.total} {update.space} analyzed"
+            )
+            self._scan_last_phase = update.space
+            self._scan_last_progress = update.analyzed
+            self._notify_scan()
+
+    async def _async_run_scan(self) -> None:
+        """Own the Modbus unit until the scan finishes; always resume polling."""
+        try:
+            # A poll or HA write already in progress is allowed to finish first.
+            async with self._modbus_lock:
+                info = self.device.info
+                result = await async_scan_datapoints(
+                    self.device._unit,
+                    model=self.device.model,
+                    firmware=(
+                        info.firmware_version or str(self.device.firmware_reference)
+                    ),
+                    hardware=info.hardware_version,
+                    system_code=(
+                        str(info.system_code) if info.system_code is not None else None
+                    ),
+                    # The HA-local unit proxy already retries timeouts twice.
+                    retries=0,
+                    progress=self._scan_progress,
+                )
+            self.scan_status = result.status
+            self.scan_report = result.report
+            self.scan_timestamp = datetime.now(UTC).isoformat(timespec="seconds")
+            self.scan_requests = result.requests
+            _LOGGER.info(
+                "%s: Modbus datapoint scan %s after %.1f s / %d read operations; "
+                "normal polling resuming",
+                self.config_entry.title,
+                result.status,
+                result.elapsed_seconds,
+                result.requests,
+            )
+            # Keep the complete report visible with HA's default WARNING level.
+            _LOGGER.warning(
+                "%s: Modbus datapoint scan report (%s):\n%s",
+                self.config_entry.title,
+                result.status,
+                result.report,
+            )
+        except asyncio.CancelledError:
+            self.scan_status = "Cancelled"
+            _LOGGER.info(
+                "%s: Modbus datapoint scan cancelled; normal polling resuming",
+                self.config_entry.title,
+            )
+            # Cancellation is an expected user action; do not retain a partial
+            # report as if all addresses had been classified.
+        except Exception:
+            self.scan_status = "Failed"
+            _LOGGER.exception(
+                "%s: Modbus datapoint scan failed", self.config_entry.title
+            )
+        finally:
+            self._scan_active = False
+            self.update_interval = SCAN_INTERVAL
+            self._notify_scan()
+            try:
+                if not self._scan_unloading:
+                    # Re-arm scheduled polling even if the immediate refresh fails.
+                    self.async_set_updated_data(self.device)
+                    await self.async_refresh()
+            finally:
+                self._scan_task = None
+
+    async def async_stop_scan_for_unload(self) -> None:
+        """Cancel and await scan cleanup before unloading the config entry."""
+        self._scan_unloading = True
+        task = self._scan_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     async def _async_update_data(self) -> Trovis557x:
         """Refresh all TROVIS data."""
         started = monotonic()
 
+        if self._scan_active:
+            # A scheduled/manual refresh can still arrive during the pause.
+            # Keep the last known values without touching the Modbus unit.
+            return self.device
         try:
-            await self.device.async_update()
-        except ModbusExceptionError as err:
-            # Unknown address on this firmware: learn it, persist it as a
-            # read exclusion and reload so the next poll skips it.
-            if await self._async_learn_unsupported_addresses(err):
-                raise UpdateFailed(
-                    "Unsupported Modbus addresses excluded automatically; "
-                    "reloading TROVIS integration"
-                ) from err
-            raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
+            async with self._modbus_lock:
+                if self._scan_active:
+                    return self.device
+                await self.device.async_update()
         except (ModbusConnectionError, ModbusTimeoutError) as err:
             # Link problems are never treated as unsupported addresses.
-            now = monotonic()
-            if self._grace.bridge(now):
-                # Keep the last good values and retry sooner. Values may be
-                # partly refreshed by the failed poll; all of them are real
-                # controller readings.
-                self.update_interval = timedelta(seconds=DEGRADED_RETRY_SECONDS)
-                _LOGGER.warning(
-                    "%s: link error (%s); keeping last values (%.0fs old, "
-                    "failure %d), retry in %.0fs",
-                    self.config_entry.title,
-                    err,
-                    self._grace.age(now),
-                    self._grace.failures,
-                    DEGRADED_RETRY_SECONDS,
-                )
+            if self._bridge_link_error(err):
                 return self.device
-            self.update_interval = SCAN_INTERVAL
             raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
         except ModbusError as err:
-            if await self._async_learn_from_garbled_block(err):
-                raise UpdateFailed(
-                    "Unsupported Modbus addresses excluded automatically; "
-                    "reloading TROVIS integration"
-                ) from err
+            # A reply that belongs to another request: the backend has already
+            # dropped the link, so this is a link glitch, not a refused address.
+            if is_desync(err):
+                if self._bridge_link_error(err):
+                    return self.device
+                raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
+            # Auto-exclusion confirmation also performs Modbus reads. It must
+            # finish before a scan takes ownership of the consumer-local unit.
+            if not self._scan_active:
+                async with self._modbus_lock:
+                    if not self._scan_active:
+                        await self._async_diagnose_illegal_address(err)
+                        await self._async_diagnose_garbled_block(err)
             if self._developer_mode:
                 _DEV_LOGGER.info(
                     "%s: Full read failed after %.2fs.",
@@ -162,6 +323,14 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
 
             raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
 
+        if ended := self._grace.success(monotonic()):
+            _LOGGER.info(
+                "%s: link recovered after %d bridged poll(s)",
+                self.config_entry.title,
+                ended,
+            )
+        self.update_interval = SCAN_INTERVAL
+
         if self._developer_mode:
             _DEV_LOGGER.info(
                 "%s: Full read took %.2fs.",
@@ -169,234 +338,179 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
                 monotonic() - started,
             )
 
-        ended = self._grace.success(monotonic())
-        if ended:
-            _LOGGER.info(
-                "%s: link recovered after %d failed poll(s)",
-                self.config_entry.title,
-                ended,
-            )
-        self.update_interval = SCAN_INTERVAL
-        self._redetect_sensors_once()
         return self.device
 
-    def _redetect_sensors_once(self) -> None:
-        """Persist physical sensors if the entry was stored without any.
-
-        Entries created while the link was unstable can carry an empty sensor
-        list: the setup probe failed and skipped sensor discovery. The regular
-        poll reads the same sensor block (with learned exclusions applied), so
-        after a successful poll the valid sensor values tell which inputs are
-        wired. Store them once and reload so the measurement entities are
-        created. Runs at most once per coordinator lifetime; no extra Modbus
-        traffic, no reload loop (the stored list is non-empty afterwards).
-        """
-        if self._sensor_redetect_done:
-            return
-        self._sensor_redetect_done = True
-
-        entry = self.config_entry
-        stored = set(entry.data.get(CONF_DETECTED_SENSORS, ()))
-        stored.update(entry.options.get(CONF_DETECTED_SENSORS, ()))
-        if stored:
-            return
-
-        try:
-            names = self.device.sensors.detected_sensor_names
-            model_definition = self.device.model_definition
-            found = sorted(
-                {name for name in names if model_definition.supports_sensor(name)}
-            )
-        except (AttributeError, TypeError, ValueError) as err:
-            _LOGGER.warning(
-                "%s: Sensor re-detection skipped: %s", entry.title, err
-            )
-            return
-
-        if not found:
-            _LOGGER.info(
-                "%s: Sensor re-detection found no physical sensors.", entry.title
-            )
-            return
-
+    def _bridge_link_error(self, err: ModbusError) -> bool:
+        """Keep the last good values for a short link outage; see LinkGrace."""
+        now = monotonic()
+        if not self._grace.bridge(now):
+            self.update_interval = SCAN_INTERVAL
+            return False
+        # All cached values are real controller readings, at most
+        # LINK_GRACE_SECONDS old. Retry sooner while degraded.
+        self.update_interval = timedelta(seconds=DEGRADED_RETRY_SECONDS)
         _LOGGER.warning(
-            "%s: Physical sensors detected after setup (%s); storing them and "
-            "reloading to create the measurement entities.",
-            entry.title,
-            ", ".join(found),
+            "%s: link error (%s); keeping last values (%.0fs old, failure %d), "
+            "retry in %.0fs",
+            self.config_entry.title,
+            err,
+            self._grace.age(now),
+            self._grace.failures,
+            DEGRADED_RETRY_SECONDS,
         )
-        if self.hass.config_entries.async_update_entry(
-            entry,
-            data={**entry.data, CONF_DETECTED_SENSORS: found},
-        ):
-            self.hass.config_entries.async_schedule_reload(entry.entry_id)
-
-    async def _async_learn_unsupported_addresses(
-        self,
-        err: ModbusExceptionError,
-    ) -> bool:
-        """Handle a clean "illegal data address" exception on a block read.
-
-        Returns True if new exclusions were stored and a reload was scheduled.
-        """
-        block = getattr(err, "block", None)
-        if block is None or err.exception_code != _ILLEGAL_DATA_ADDRESS:
-            return False
-        return await self._async_learn_block(
-            block.space,
-            block.address,
-            block.count,
-        )
-
-    async def _async_learn_from_garbled_block(self, err: ModbusError) -> bool:
-        """Handle a malformed reply (FW 2.00 coil exception) on a block read.
-
-        The backend only reports the call prefix, so the block is recovered
-        from the error message. Single addresses must fail twice before they
-        are excluded, so line noise alone cannot exclude a valid address.
-        """
-        match = _CALL_PREFIX.match(str(err))
-        if match is None:
-            return False
-        return await self._async_learn_block(
-            _READER_TO_SPACE[match.group(1)],
-            int(match.group(2)),
-            int(match.group(3)),
-            garbled=True,
-        )
-
-    async def _async_learn_block(
-        self,
-        space: str,
-        address: int,
-        count: int,
-        *,
-        garbled: bool = False,
-    ) -> bool:
-        """Exclude the refused addresses of one block and schedule a reload."""
-        if space not in _LEARNABLE_SPACES or count < 1:
-            return False
-
-        option_key, reader_name = _LEARNABLE_SPACES[space]
-        block_addresses = range(address, address + count)
-
-        # Narrow a multi-address block down to the addresses that are really
-        # missing, so valid neighbours in the same block keep being read.
-        refused = await self._async_probe_single_addresses(
-            reader_name,
-            block_addresses,
-            garbled=garbled,
-        )
-        if refused is None:
-            # Link problem while probing: do not exclude anything.
-            return False
-        if not refused:
-            if garbled:
-                # Every address answered on its own: the block failure was
-                # most likely transient, so exclude nothing.
-                return False
-            # Clean exception for the block, but every single address
-            # answered: fall back to excluding the whole block.
-            refused = set(block_addresses)
-
-        entry = self.config_entry
-        try:
-            current = parse_address_list(str(entry.options.get(option_key, "") or ""))
-        except ValueError:
-            current = frozenset()
-
-        merged = set(current) | refused
-        if merged == set(current):
-            # Already excluded but still refused: nothing new to learn, so
-            # do not reload in a loop.
-            return False
-        if len(merged) > _MAX_AUTO_EXCLUDED_PER_SPACE:
-            _LOGGER.error(
-                "%s: Controller refused %s %s; not auto-excluding because the "
-                "limit of %d excluded %s addresses would be exceeded. Check "
-                "unit ID and connection",
-                entry.title,
-                space,
-                format_address_list(refused),
-                _MAX_AUTO_EXCLUDED_PER_SPACE,
-                space,
-            )
-            return False
-
-        value = format_address_list(merged)
-        _LOGGER.warning(
-            "%s: Controller does not support %s address(es) %s (%s, likely "
-            "older firmware). Excluding them from reads; %s is now '%s'",
-            entry.title,
-            space,
-            format_address_list(refused),
-            "malformed exception reply" if garbled else "Modbus exception 2",
-            option_key,
-            value,
-        )
-
-        options = dict(entry.options)
-        options[option_key] = value
-        if self.hass.config_entries.async_update_entry(entry, options=options):
-            self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return True
 
-    async def _async_probe_single_addresses(
-        self,
-        reader_name: str,
-        addresses: range,
-        *,
-        garbled: bool = False,
-    ) -> set[int] | None:
-        """Return the addresses the controller refuses when read one by one.
+    async def _async_diagnose_garbled_block(self, error: ModbusError) -> None:
+        """Learn addresses that old firmware refuses with a malformed reply.
 
-        Returns None if the link failed while probing. With ``garbled`` set,
-        a malformed reply counts as refusal only if it repeats on a retry.
+        TROVIS 5573 FW 2.00 answers unsupported coils with a broken exception
+        frame instead of a clean 0x02, so ``_async_diagnose_illegal_address``
+        never sees them. Each address of the block must fail on its own
+        (twice) before it is stored in the firmware-bound automatic list.
         """
-        unit = getattr(self.device, "_unit", None)
-        reader = getattr(unit, reader_name, None) if unit is not None else None
-        if reader is None:
-            # No direct reader: the whole block is the best answer, but only
-            # for clean exceptions; never guess on malformed replies.
-            return None if garbled else set(addresses)
-        if len(addresses) == 1 and not garbled:
-            # Single-address block with a clean exception: already decided.
-            return set(addresses)
+        if self._exclusion_reload_pending:
+            return
+        block = garbled_block(error)
+        firmware = getattr(self.device, "firmware_reference", None)
+        if block is None or not isinstance(firmware, int):
+            return
+        space, address, count = block
+        entry = self.config_entry
+        try:
+            confirmed = await async_confirm_garbled_addresses(
+                self.device._unit, space, address, count
+            )
+        except (ModbusError, ValueError) as diagnostic_error:
+            _LOGGER.warning(
+                "%s: Cannot confirm malformed %s block %d..%d: %s; "
+                "no automatic exclusion learned",
+                entry.title,
+                space,
+                address,
+                address + count - 1,
+                diagnostic_error,
+            )
+            return
+        if not confirmed:
+            _LOGGER.info(
+                "%s: %s block %d..%d returned a malformed reply, but every "
+                "single address answered; treated as transient",
+                entry.title,
+                space,
+                address,
+                address + count - 1,
+            )
+            return
+        key = CONF_EXCLUDED_REGISTERS if space == "holding" else CONF_EXCLUDED_COILS
+        try:
+            manually, automatically = option_parts(entry.options.get(key))
+            firmware_matches = (
+                entry.options.get(CONF_AUTO_EXCLUSIONS_FIRMWARE) == firmware
+            )
+            already_excluded = parse_address_list(manually) | (
+                parse_address_list(automatically) if firmware_matches else frozenset()
+            )
+            to_add = confirmed - already_excluded
+            if not to_add:
+                return
+            options = with_confirmed_automatic(
+                entry.options,
+                firmware,
+                set(to_add) if space == "holding" else set(),
+                set(to_add) if space == "coil" else set(),
+            )
+        except ValueError as err:
+            _LOGGER.error(
+                "%s: Cannot persist automatic Modbus exclusions: %s",
+                entry.title,
+                err,
+            )
+            return
+        _LOGGER.warning(
+            "%s: Model %s / firmware %d: malformed replies for %s block %d..%d; "
+            "excluding only addresses %s (zero-based)",
+            entry.title,
+            self.device.model,
+            firmware,
+            space,
+            address,
+            address + count - 1,
+            ",".join(str(item) for item in sorted(to_add)),
+        )
+        if self.hass.config_entries.async_update_entry(entry, options=options):
+            self._exclusion_reload_pending = True
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
 
-        refused: set[int] = set()
-        for address in addresses:
-            attempts = 2 if garbled else 1
-            for attempt in range(attempts):
-                if garbled:
-                    await asyncio.sleep(_GARBLED_SETTLE_SECONDS)
-                try:
-                    await reader(address, 1)
-                except ModbusExceptionError as err:
-                    if err.exception_code == _ILLEGAL_DATA_ADDRESS:
-                        refused.add(address)
-                    else:
-                        # Any other exception: do not guess, keep the address.
-                        _LOGGER.debug(
-                            "Probe of address %d returned exception %s",
-                            address,
-                            err.exception_code,
-                        )
-                    break
-                except (ModbusConnectionError, ModbusTimeoutError) as err:
-                    # Link problem during probing: abort, exclude nothing new.
-                    _LOGGER.debug(
-                        "Probing aborted at address %d: %s", address, err
-                    )
-                    return None
-                except ModbusError as err:
-                    if not garbled:
-                        _LOGGER.debug(
-                            "Probing aborted at address %d: %s", address, err
-                        )
-                        return None
-                    if attempt == attempts - 1:
-                        # Malformed reply twice in a row: unsupported.
-                        refused.add(address)
-                else:
-                    break
-        return refused
+    async def _async_diagnose_illegal_address(self, error: ModbusError) -> None:
+        """Learn only confirmed single-address 0x02 errors from bounded blocks."""
+        if self._exclusion_reload_pending:
+            return
+        block = illegal_address_block(error)
+        firmware = getattr(self.device, "firmware_reference", None)
+        if block is None or not isinstance(firmware, int):
+            return
+        entry = self.config_entry
+        key = (
+            CONF_EXCLUDED_REGISTERS if block.space == "holding" else CONF_EXCLUDED_COILS
+        )
+        try:
+            confirmed = await async_confirm_illegal_addresses(self.device._unit, block)
+        except ModbusError as diagnostic_error:
+            _LOGGER.warning(
+                "%s: Cannot confirm illegal %s block %d..%d: %s; "
+                "no automatic exclusion learned",
+                entry.title,
+                block.space,
+                block.address,
+                block.address + block.count - 1,
+                diagnostic_error,
+            )
+            return
+        if not confirmed:
+            _LOGGER.warning(
+                "%s: Read block %s %d..%d was rejected with 0x02, "
+                "but every single address succeeded; no exclusion learned",
+                entry.title,
+                block.space,
+                block.address,
+                block.address + block.count - 1,
+            )
+            return
+        try:
+            manually, automatically = option_parts(entry.options.get(key))
+            firmware_matches = (
+                entry.options.get(CONF_AUTO_EXCLUSIONS_FIRMWARE) == firmware
+            )
+            already_excluded = parse_address_list(manually) | (
+                parse_address_list(automatically) if firmware_matches else frozenset()
+            )
+            to_add = confirmed - already_excluded
+            if not to_add:
+                return
+            options = with_confirmed_automatic(
+                entry.options,
+                firmware,
+                set(to_add) if block.space == "holding" else set(),
+                set(to_add) if block.space == "coil" else set(),
+            )
+        except ValueError as err:
+            _LOGGER.error(
+                "%s: Cannot persist automatic Modbus exclusions: %s",
+                entry.title,
+                err,
+            )
+            return
+        _LOGGER.warning(
+            "%s: Model %s / firmware %d: confirmed Modbus 0x02 for %s "
+            "block %d..%d; excluding only addresses %s (zero-based)",
+            entry.title,
+            self.device.model,
+            firmware,
+            block.space,
+            block.address,
+            block.address + block.count - 1,
+            ",".join(str(address) for address in sorted(to_add)),
+        )
+        if self.hass.config_entries.async_update_entry(entry, options=options):
+            self._exclusion_reload_pending = True
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)

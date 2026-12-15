@@ -376,7 +376,8 @@ class TrovisPumpControlSelect(TrovisEntity, SelectEntity):
 
         setter = getattr(self._subsystem, self.entity_description.setter_method)
         try:
-            await setter(requested, access_code=self.coordinator.access_code)
+            async with self.coordinator.async_modbus_write_guard():
+                await setter(requested, access_code=self.coordinator.access_code)
         except (
             TrovisWriteAccessDisabledError,
             TrovisWriteAccessError,
@@ -432,6 +433,14 @@ class TrovisSelect(TrovisEntity, SelectEntity):
                 return "automatic"
             if ownership is None:
                 return None
+
+            from .fw200_compat import commanded_mode, needs_mode_fallback
+
+            if needs_mode_fallback(self._subsystem):
+                # Old firmware without HR40074: show the last mode commanded
+                # through HA while ownership is still GLT.
+                commanded = commanded_mode(self._subsystem)
+                return None if commanded is None else self._key_by_value.get(commanded)
 
             value = self._subsystem.active_mode
             if value is None:

@@ -25,8 +25,10 @@ from homeassistant.helpers.entity import DeviceInfo, async_generate_entity_id
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 from modbus_connection import (
+    ModbusError,
     ModbusSerialParams,
     ModbusTcpParams,
+    ModbusTimeoutError,
 )
 
 from .const import (
@@ -37,7 +39,9 @@ from .const import (
     CONF_DEVICE,
     CONF_EXCLUDED_COILS,
     CONF_EXCLUDED_REGISTERS,
+    CONF_FIRMWARE,
     CONF_FRAMER,
+    CONF_HEAT_METER_INDICES,
     CONF_HOST,
     CONF_MODEL,
     CONF_PARITY,
@@ -56,8 +60,7 @@ from .const import (
     FRAMER_RTU,
     FRAMER_SOCKET,
 )
-from .modbus_link import with_read_retries as _with_read_retries
-from .read_exclusions import parse_address_list
+from .exclusion_state import effective_addresses, invalidate_stale_automatic
 
 if TYPE_CHECKING:
     from trovis_modbus.metadata import (
@@ -77,6 +80,7 @@ ATTR_SIMULATION_VALUE = "value"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOGGER = logging.getLogger(__name__)
+_READ_RETRIES = 2
 
 
 def _socket_device(host: str, port: int) -> str:
@@ -168,6 +172,11 @@ def component_supports_datapoint(
     field: str,
 ) -> bool:
     """Return whether a component exposes metadata for a datapoint."""
+    # Metadata alone is insufficient: model ranges, per-device exclusions,
+    # and firmware ``None`` overrides can remove fields that remain declared.
+    readable = getattr(component, "is_field_readable", None)
+    if callable(readable) and not readable(field):
+        return False
     try:
         require_datapoint_metadata(component, field)
     except ValueError:
@@ -245,6 +254,79 @@ else:
         apply_local_log_overrides()
 
 
+class _ReadRetryModbusUnit:
+    """TROVIS-local ModbusUnit proxy with timeout retries for pure reads.
+
+    The Home Assistant unit may be shared, so do not monkeypatch methods on the
+    Core-owned object itself. This proxy affects only the TROVIS consumer while
+    forwarding the complete remaining ModbusUnit surface unchanged.
+    """
+
+    def __init__(self, unit: Any, device_name: str) -> None:
+        self._unit = unit
+        self._device_name = device_name
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward every operation not overridden below to the shared unit."""
+        return getattr(self._unit, name)
+
+    async def _read_with_retry(
+        self,
+        method_name: str,
+        address: int,
+        count: int,
+    ) -> Any:
+        method = getattr(self._unit, method_name)
+
+        for attempt in range(_READ_RETRIES + 1):
+            try:
+                result = await method(address, count)
+            except ModbusTimeoutError:
+                if attempt >= _READ_RETRIES:
+                    _log_read_retry(
+                        "%s: %s(%d, %d) timed out on all %d attempts.",
+                        self._device_name,
+                        method_name,
+                        address,
+                        count,
+                        _READ_RETRIES + 1,
+                    )
+                    raise
+
+                _log_read_retry(
+                    "%s: %s(%d, %d) timed out, retry %d/%d.",
+                    self._device_name,
+                    method_name,
+                    address,
+                    count,
+                    attempt + 1,
+                    _READ_RETRIES,
+                )
+                continue
+
+            if attempt:
+                _log_read_retry(
+                    "%s: %s(%d, %d) retry succeeded on attempt %d/%d.",
+                    self._device_name,
+                    method_name,
+                    address,
+                    count,
+                    attempt + 1,
+                    _READ_RETRIES + 1,
+                )
+            return result
+
+        raise AssertionError("unreachable")
+
+    async def read_holding_registers(self, address: int, count: int) -> list[int]:
+        """Read holding registers with up to two timeout retries."""
+        return await self._read_with_retry("read_holding_registers", address, count)
+
+    async def read_coils(self, address: int, count: int) -> list[bool]:
+        """Read coils with up to two timeout retries."""
+        return await self._read_with_retry("read_coils", address, count)
+
+
 def _log_read_retry(message: str, *args: object) -> None:
     """Log retry diagnostics only in developer mode or normal DEBUG logging."""
     if DEVELOPER_MODE and log_dev_info is not None:
@@ -254,11 +336,10 @@ def _log_read_retry(message: str, *args: object) -> None:
 
 
 def with_read_retries(unit: Any, device_name: str) -> Any:
-    """Return a TROVIS-local unit view with resynchronising read retries.
-
-    See ``modbus_link`` for why a plain retry is not enough on slow links.
-    """
-    return _with_read_retries(unit, device_name, log=_log_read_retry)
+    """Return a TROVIS-local unit view with pure-read timeout retries."""
+    if isinstance(unit, _ReadRetryModbusUnit):
+        return unit
+    return _ReadRetryModbusUnit(unit, device_name)
 
 
 def rk1_to_rk3_indices(coordinator: TrovisCoordinator) -> tuple[int, ...]:
@@ -327,6 +408,10 @@ def _sub_device(
         return "pumps_and_valves", "Pumps and Valves", "pumps_and_valves"
     if component == "buffer_tank":
         return _rk_sub_device(coordinator, 1)
+
+    if component in {"wmz1", "wmz2", "wmz3"}:
+        index = int(component[-1])
+        return component, f"WMZ{index} – Heat meter {index}", component
 
     if component.startswith("rk") and component[2:].isdigit():
         index = int(component[2:])
@@ -424,11 +509,12 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
         if not self.coordinator.device.writing_enabled:
             raise HomeAssistantError("Please enable writing for changes!")
         try:
-            verified = await self._subsystem.async_write_datapoint(
-                field,
-                value,
-                access_code=self.coordinator.access_code,
-            )
+            async with self.coordinator.async_modbus_write_guard():
+                verified = await self._subsystem.async_write_datapoint(
+                    field,
+                    value,
+                    access_code=self.coordinator.access_code,
+                )
         except (
             TrovisWriteAccessDisabledError,
             TrovisWriteAccessError,
@@ -454,11 +540,6 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
         # Keep the old full-refresh path for those exceptional writes only.
         await self.coordinator.async_request_refresh()
 
-    def _mode_label(self) -> str:
-        """Return a short circuit label (Rk1 ...) for operating-mode logs."""
-        index = getattr(self._subsystem, "_index", None)
-        return f"Rk{index}" if index is not None else type(self._subsystem).__name__
-
     async def _async_set_operating_mode(self, value: object) -> None:
         """Set one external operating mode without the HA write-access gate."""
         from trovis_modbus import (
@@ -468,36 +549,38 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
             TrovisWriteVerificationError,
         )
 
-        from .fw200_mode import (
-            Fw200ModeError,
-            async_set_mode_via_status_coils,
-            needs_status_coil_fallback,
+        from .fw200_compat import (
+            async_set_mode_without_active_mode,
+            needs_mode_fallback,
         )
 
-        if needs_status_coil_fallback(self._subsystem):
-            # Firmware without the effective-mode register (e.g. 5573 FW 2.00):
-            # write once, verify through the status coils instead.
+        if needs_mode_fallback(self._subsystem):
+            # Old firmware without the effective-mode register (e.g. 5573
+            # FW 2.00): write once, confirm via ownership/status coils.
             try:
-                await async_set_mode_via_status_coils(
-                    self._subsystem,
-                    value,
-                    access_code=self.coordinator.access_code,
-                    label=self._mode_label(),
-                )
+                async with self.coordinator.async_modbus_write_guard():
+                    await async_set_mode_without_active_mode(
+                        self._subsystem,
+                        value,
+                        access_code=self.coordinator.access_code,
+                        label=self._mode_label(),
+                    )
             except (
-                Fw200ModeError,
                 TrovisWriteAccessDisabledError,
                 TrovisWriteAccessError,
+                TrovisWriteVerificationError,
+                TrovisValueValidationError,
             ) as err:
                 raise HomeAssistantError(str(err)) from err
             self.coordinator.async_set_updated_data(self.coordinator.device)
             return
 
         try:
-            await self._subsystem.async_set_operating_mode(
-                value,
-                access_code=self.coordinator.access_code,
-            )
+            async with self.coordinator.async_modbus_write_guard():
+                await self._subsystem.async_set_operating_mode(
+                    value,
+                    access_code=self.coordinator.access_code,
+                )
         except (
             TrovisWriteAccessDisabledError,
             TrovisWriteAccessError,
@@ -518,32 +601,11 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
             TrovisWriteVerificationError,
         )
 
-        from .fw200_mode import (
-            Fw200ModeError,
-            async_release_via_ownership_coil,
-            needs_status_coil_fallback,
-        )
-
-        if needs_status_coil_fallback(self._subsystem):
-            try:
-                await async_release_via_ownership_coil(
-                    self._subsystem,
-                    access_code=self.coordinator.access_code,
-                    label=self._mode_label(),
-                )
-            except (
-                Fw200ModeError,
-                TrovisWriteAccessDisabledError,
-                TrovisWriteAccessError,
-            ) as err:
-                raise HomeAssistantError(str(err)) from err
-            self.coordinator.async_set_updated_data(self.coordinator.device)
-            return
-
         try:
-            await self._subsystem.async_release_operating_mode_control(
-                access_code=self.coordinator.access_code,
-            )
+            async with self.coordinator.async_modbus_write_guard():
+                await self._subsystem.async_release_operating_mode_control(
+                    access_code=self.coordinator.access_code,
+                )
         except (
             TrovisWriteAccessDisabledError,
             TrovisWriteAccessError,
@@ -551,8 +613,17 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
         ) as err:
             raise HomeAssistantError(str(err)) from err
 
+        from .fw200_compat import forget_commanded_mode
+
+        forget_commanded_mode(self._subsystem)
+
         # The library verified ownership=AUTARK and refreshed active_mode.
         self.coordinator.async_set_updated_data(self.coordinator.device)
+
+    def _mode_label(self) -> str:
+        """Return a short circuit label (Rk1 ...) for operating-mode logs."""
+        index = getattr(self._subsystem, "_index", None)
+        return f"Rk{index}" if index is not None else type(self._subsystem).__name__
 
 
 async def _async_set_simulation_value(
@@ -620,6 +691,7 @@ async def async_setup(
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     # Temporarily disabled; dedicated redesign pending - this is NOT a thermostat!
     # Platform.CLIMATE,
     Platform.DATE,
@@ -643,6 +715,12 @@ async def async_setup_entry(
 
     from .coordinator import TrovisCoordinator
 
+    if not hasattr(Trovis557x, "async_identify"):
+        raise ConfigEntryNotReady(
+            "Install the updated trovis-modbus library before starting "
+            "this version of the HA integration"
+        )
+
     settings = {
         **entry.data,
         **entry.options,
@@ -651,12 +729,7 @@ async def async_setup_entry(
         unit_id = int(settings[CONF_UNIT_ID])
         model = int(settings[CONF_MODEL])
         detected_sensors = tuple(settings[CONF_DETECTED_SENSORS])
-        excluded_registers = parse_address_list(
-            str(settings.get(CONF_EXCLUDED_REGISTERS, "") or "")
-        )
-        excluded_coils = parse_address_list(
-            str(settings.get(CONF_EXCLUDED_COILS, "") or "")
-        )
+        heat_meter_indices = tuple(settings.get(CONF_HEAT_METER_INDICES, ()))
         params = create_modbus_params(settings)
         unit = with_read_retries(
             async_get_unit(hass, entry, params, unit_id),
@@ -669,16 +742,52 @@ async def async_setup_entry(
     except HomeAssistantError as err:
         raise ConfigEntryNotReady(str(err)) from err
 
+    # A mandatory two-register identity read precedes ALL polling-plan
+    # creation.  The HA integration does not interpret firmware address maps;
+    # the Library alone selects applicable field overrides.
+    try:
+        identity = await Trovis557x.async_identify(unit)
+    except (ModbusError, OSError, ValueError) as err:
+        raise ConfigEntryNotReady(
+            f"Cannot read mandatory TROVIS model/firmware identity: {err}"
+        ) from err
+    if identity.model != model:
+        raise ConfigEntryNotReady(
+            f"Configured TROVIS {model}, controller reports TROVIS "
+            f"{identity.model}; use Reconfigure to update this device"
+        )
+    try:
+        options = invalidate_stale_automatic(entry.options, identity.firmware)
+        excluded_registers = effective_addresses(
+            options, CONF_EXCLUDED_REGISTERS, identity.firmware
+        )
+        excluded_coils = effective_addresses(
+            options, CONF_EXCLUDED_COILS, identity.firmware
+        )
+    except (TypeError, ValueError) as err:
+        raise ConfigEntryNotReady(f"Invalid TROVIS exclusion settings: {err}") from err
+
     try:
         device = Trovis557x(
             unit,
             model=model,
             detected_sensors=detected_sensors,
+            heat_meter_indices=heat_meter_indices,
             excluded_registers=excluded_registers,
             excluded_coils=excluded_coils,
+            firmware_reference=identity.firmware,
         )
     except ValueError as err:
         raise ConfigEntryNotReady(str(err)) from err
+
+    # A firmware update invalidates only the old auto-learned exclusions.
+    # Existing manual exclusions and WMZ selection survive unchanged.
+    if options != dict(entry.options):
+        hass.config_entries.async_update_entry(entry, options=options)
+    if entry.data.get(CONF_FIRMWARE) != identity.firmware:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_FIRMWARE: identity.firmware}
+        )
 
     coordinator = TrovisCoordinator(
         hass,
@@ -696,10 +805,9 @@ async def async_setup_entry(
     await coordinator.async_refresh()
 
     # Entities that depend on the hydronic configuration (Kp/Tn/Ty, 3-point
-    # mode, ...) are only created when the system code is known now. A setup
-    # during a link outage (e.g. a self-healing reload while the ESPHome
-    # serial proxy is down) would otherwise drop them until the next reload.
-    # ConfigEntryNotReady makes Home Assistant retry with backoff instead.
+    # mode, ...) are created only if the system code is known now. If the link
+    # drops between the identity read and this first poll, they would be
+    # skipped until the next reload; retry with Home Assistant's backoff.
     from .setup_guard import setup_not_ready_reason
 
     if reason := setup_not_ready_reason(
@@ -741,6 +849,7 @@ async def async_unload_entry(
     entry: ConfigEntry[TrovisCoordinator],
 ) -> bool:
     """Unload a Trovis 557x config entry."""
+    await entry.runtime_data.async_stop_scan_for_unload()
     return await hass.config_entries.async_unload_platforms(
         entry,
         PLATFORMS,
