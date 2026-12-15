@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from homeassistant.config_entries import ConfigEntry
@@ -16,7 +16,11 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from modbus_connection import ModbusError
+from modbus_connection import (
+    ModbusConnectionError,
+    ModbusError,
+    ModbusTimeoutError,
+)
 from trovis_modbus import (
     DEFAULT_WRITE_ACCESS_CODE,
     ScanProgress,
@@ -41,6 +45,12 @@ from .exclusion_state import (
     option_parts,
     with_confirmed_automatic,
 )
+from .fw200_compat import (
+    async_confirm_garbled_addresses,
+    garbled_block,
+    is_desync,
+)
+from .link_grace import DEGRADED_RETRY_SECONDS, LinkGrace
 from .read_exclusions import parse_address_list
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +89,9 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
         self._scan_last_progress = 0
         self._scan_last_phase: str | None = None
         self._scan_unloading = False
+        # Short link outages (ESPHome serial/TCP bridge) keep the last good
+        # values instead of turning every entity unavailable; see LinkGrace.
+        self._grace = LinkGrace()
         self.scan_status = "Idle"
         self.scan_report: str | None = None
         self.scan_timestamp: str | None = None
@@ -282,13 +295,25 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
                 if self._scan_active:
                     return self.device
                 await self.device.async_update()
+        except (ModbusConnectionError, ModbusTimeoutError) as err:
+            # Link problems are never treated as unsupported addresses.
+            if self._bridge_link_error(err):
+                return self.device
+            raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
         except ModbusError as err:
+            # A reply that belongs to another request: the backend has already
+            # dropped the link, so this is a link glitch, not a refused address.
+            if is_desync(err):
+                if self._bridge_link_error(err):
+                    return self.device
+                raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
             # Auto-exclusion confirmation also performs Modbus reads. It must
             # finish before a scan takes ownership of the consumer-local unit.
             if not self._scan_active:
                 async with self._modbus_lock:
                     if not self._scan_active:
                         await self._async_diagnose_illegal_address(err)
+                        await self._async_diagnose_garbled_block(err)
             if self._developer_mode:
                 _DEV_LOGGER.info(
                     "%s: Full read failed after %.2fs.",
@@ -298,6 +323,14 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
 
             raise UpdateFailed(f"Error communicating with Trovis: {err}") from err
 
+        if ended := self._grace.success(monotonic()):
+            _LOGGER.info(
+                "%s: link recovered after %d bridged poll(s)",
+                self.config_entry.title,
+                ended,
+            )
+        self.update_interval = SCAN_INTERVAL
+
         if self._developer_mode:
             _DEV_LOGGER.info(
                 "%s: Full read took %.2fs.",
@@ -306,6 +339,107 @@ class TrovisCoordinator(DataUpdateCoordinator[Trovis557x]):
             )
 
         return self.device
+
+    def _bridge_link_error(self, err: ModbusError) -> bool:
+        """Keep the last good values for a short link outage; see LinkGrace."""
+        now = monotonic()
+        if not self._grace.bridge(now):
+            self.update_interval = SCAN_INTERVAL
+            return False
+        # All cached values are real controller readings, at most
+        # LINK_GRACE_SECONDS old. Retry sooner while degraded.
+        self.update_interval = timedelta(seconds=DEGRADED_RETRY_SECONDS)
+        _LOGGER.warning(
+            "%s: link error (%s); keeping last values (%.0fs old, failure %d), "
+            "retry in %.0fs",
+            self.config_entry.title,
+            err,
+            self._grace.age(now),
+            self._grace.failures,
+            DEGRADED_RETRY_SECONDS,
+        )
+        return True
+
+    async def _async_diagnose_garbled_block(self, error: ModbusError) -> None:
+        """Learn addresses that old firmware refuses with a malformed reply.
+
+        TROVIS 5573 FW 2.00 answers unsupported coils with a broken exception
+        frame instead of a clean 0x02, so ``_async_diagnose_illegal_address``
+        never sees them. Each address of the block must fail on its own
+        (twice) before it is stored in the firmware-bound automatic list.
+        """
+        if self._exclusion_reload_pending:
+            return
+        block = garbled_block(error)
+        firmware = getattr(self.device, "firmware_reference", None)
+        if block is None or not isinstance(firmware, int):
+            return
+        space, address, count = block
+        entry = self.config_entry
+        try:
+            confirmed = await async_confirm_garbled_addresses(
+                self.device._unit, space, address, count
+            )
+        except (ModbusError, ValueError) as diagnostic_error:
+            _LOGGER.warning(
+                "%s: Cannot confirm malformed %s block %d..%d: %s; "
+                "no automatic exclusion learned",
+                entry.title,
+                space,
+                address,
+                address + count - 1,
+                diagnostic_error,
+            )
+            return
+        if not confirmed:
+            _LOGGER.info(
+                "%s: %s block %d..%d returned a malformed reply, but every "
+                "single address answered; treated as transient",
+                entry.title,
+                space,
+                address,
+                address + count - 1,
+            )
+            return
+        key = CONF_EXCLUDED_REGISTERS if space == "holding" else CONF_EXCLUDED_COILS
+        try:
+            manually, automatically = option_parts(entry.options.get(key))
+            firmware_matches = (
+                entry.options.get(CONF_AUTO_EXCLUSIONS_FIRMWARE) == firmware
+            )
+            already_excluded = parse_address_list(manually) | (
+                parse_address_list(automatically) if firmware_matches else frozenset()
+            )
+            to_add = confirmed - already_excluded
+            if not to_add:
+                return
+            options = with_confirmed_automatic(
+                entry.options,
+                firmware,
+                set(to_add) if space == "holding" else set(),
+                set(to_add) if space == "coil" else set(),
+            )
+        except ValueError as err:
+            _LOGGER.error(
+                "%s: Cannot persist automatic Modbus exclusions: %s",
+                entry.title,
+                err,
+            )
+            return
+        _LOGGER.warning(
+            "%s: Model %s / firmware %d: malformed replies for %s block %d..%d; "
+            "excluding only addresses %s (zero-based)",
+            entry.title,
+            self.device.model,
+            firmware,
+            space,
+            address,
+            address + count - 1,
+            ",".join(str(item) for item in sorted(to_add)),
+        )
+        if self.hass.config_entries.async_update_entry(entry, options=options):
+            self._exclusion_reload_pending = True
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
 
     async def _async_diagnose_illegal_address(self, error: ModbusError) -> None:
         """Learn only confirmed single-address 0x02 errors from bounded blocks."""

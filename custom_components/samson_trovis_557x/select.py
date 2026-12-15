@@ -434,6 +434,14 @@ class TrovisSelect(TrovisEntity, SelectEntity):
             if ownership is None:
                 return None
 
+            from .fw200_compat import commanded_mode, needs_mode_fallback
+
+            if needs_mode_fallback(self._subsystem):
+                # Old firmware without HR40074: show the last mode commanded
+                # through HA while ownership is still GLT.
+                commanded = commanded_mode(self._subsystem)
+                return None if commanded is None else self._key_by_value.get(commanded)
+
             value = self._subsystem.active_mode
             if value is None:
                 return None

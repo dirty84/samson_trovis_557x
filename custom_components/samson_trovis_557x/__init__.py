@@ -549,6 +549,32 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
             TrovisWriteVerificationError,
         )
 
+        from .fw200_compat import (
+            async_set_mode_without_active_mode,
+            needs_mode_fallback,
+        )
+
+        if needs_mode_fallback(self._subsystem):
+            # Old firmware without the effective-mode register (e.g. 5573
+            # FW 2.00): write once, confirm via ownership/status coils.
+            try:
+                async with self.coordinator.async_modbus_write_guard():
+                    await async_set_mode_without_active_mode(
+                        self._subsystem,
+                        value,
+                        access_code=self.coordinator.access_code,
+                        label=self._mode_label(),
+                    )
+            except (
+                TrovisWriteAccessDisabledError,
+                TrovisWriteAccessError,
+                TrovisWriteVerificationError,
+                TrovisValueValidationError,
+            ) as err:
+                raise HomeAssistantError(str(err)) from err
+            self.coordinator.async_set_updated_data(self.coordinator.device)
+            return
+
         try:
             async with self.coordinator.async_modbus_write_guard():
                 await self._subsystem.async_set_operating_mode(
@@ -587,8 +613,17 @@ class TrovisEntity(CoordinatorEntity["TrovisCoordinator"]):
         ) as err:
             raise HomeAssistantError(str(err)) from err
 
+        from .fw200_compat import forget_commanded_mode
+
+        forget_commanded_mode(self._subsystem)
+
         # The library verified ownership=AUTARK and refreshed active_mode.
         self.coordinator.async_set_updated_data(self.coordinator.device)
+
+    def _mode_label(self) -> str:
+        """Return a short circuit label (Rk1 ...) for operating-mode logs."""
+        index = getattr(self._subsystem, "_index", None)
+        return f"Rk{index}" if index is not None else type(self._subsystem).__name__
 
 
 async def _async_set_simulation_value(
@@ -768,6 +803,19 @@ async def async_setup_entry(
     # do not prevent the config entry from loading when single optional Modbus
     # blocks (coils or registers) cannot be read.
     await coordinator.async_refresh()
+
+    # Entities that depend on the hydronic configuration (Kp/Tn/Ty, 3-point
+    # mode, ...) are created only if the system code is known now. If the link
+    # drops between the identity read and this first poll, they would be
+    # skipped until the next reload; retry with Home Assistant's backoff.
+    from .setup_guard import setup_not_ready_reason
+
+    if reason := setup_not_ready_reason(
+        coordinator.device,
+        last_update_success=coordinator.last_update_success,
+    ):
+        await coordinator.async_shutdown()
+        raise ConfigEntryNotReady(reason)
 
     # Register the physical TROVIS controller before any platform constructs
     # sub-device entities. Home Assistant 2026.9 deprecates identifier tuples
